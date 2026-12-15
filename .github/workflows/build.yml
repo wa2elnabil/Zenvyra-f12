@@ -61,6 +61,9 @@ jobs:
   build-apks:
     name: Build and publish APKs
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     timeout-minutes: 60
     steps:
       - name: Checkout source
@@ -160,16 +163,26 @@ jobs:
           set -euo pipefail
           TAG="debug-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           APK_DIR="app/build/outputs/apk/debug"
-          gh release create "$TAG" \
-            "$APK_DIR/app-arm64-v8a-debug.apk" \
-            "$APK_DIR/app-armeabi-v7a-debug.apk" \
-            "$APK_DIR/app-x86_64-debug.apk" \
-            "$APK_DIR/app-x86-debug.apk" \
-            "$APK_DIR/app-universal-debug.apk" \
-            "$APK_DIR/SHA256SUMS.txt" \
-            --title "Zenvyra Debug Build ${GITHUB_RUN_NUMBER}" \
-            --notes "Automated debug build from commit ${GITHUB_SHA}. Prefer app-arm64-v8a-debug.apk on modern phones. app-universal-debug.apk includes all ABIs and is larger." \
-            --prerelease
+          NOTES="Automated debug build from commit ${GITHUB_SHA}. Prefer app-arm64-v8a-debug.apk on modern phones. app-universal-debug.apk includes all ABIs and is larger."
+          assets=(
+            "$APK_DIR/app-arm64-v8a-debug.apk"
+            "$APK_DIR/app-armeabi-v7a-debug.apk"
+            "$APK_DIR/app-x86_64-debug.apk"
+            "$APK_DIR/app-x86-debug.apk"
+            "$APK_DIR/app-universal-debug.apk"
+            "$APK_DIR/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "Zenvyra Debug Build ${GITHUB_RUN_NUMBER}" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
+
           RELEASE_URL="$(gh release view "$TAG" --json url --jq .url)"
           {
             echo
