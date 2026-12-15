@@ -1,0 +1,12 @@
+Zenvyra is a native Android VPN/proxy client for VLESS (including REALITY), VMess, Trojan, Shadowsocks, and Hysteria2.
+
+Features:
+• Import subscription URLs or individual share links
+• Country-aware server list with optional Smart Connect
+• Kill switch with safe server switching (no open-network gap)
+• Per-app routing, DNS-over-HTTPS defaults, themes including AMOLED
+• Isolated :vpn data-plane process for the tunnel
+
+Legal: for personal, lawful use only. You are responsible for complying with applicable laws and network policies. The maintainers do not operate or provide proxy servers.
+
+License: Apache-2.0 (see LICENSE and NOTICE).

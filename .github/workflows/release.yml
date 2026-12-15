@@ -1,0 +1,176 @@
+name: Release signed ABI-split APKs
+
+# Tag a commit as v1.2.3 (or use workflow_dispatch) to build minify+shrink
+# release APKs, checksum them, and attach them to a GitHub Release.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to create or update (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: JVM unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: bash scripts/fetch-native-libs.sh
+      - run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
+
+  release-apks:
+    name: Build release APKs
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: chmod +x gradlew scripts/*.sh
+      - run: bash scripts/fetch-native-libs.sh
+
+      # Optional signing: set repository secrets ZENVYRA_KEYSTORE_BASE64,
+      # ZENVYRA_KEYSTORE_PASSWORD, ZENVYRA_KEY_ALIAS, ZENVYRA_KEY_PASSWORD.
+      # Without them, R8 still minifies; APKs are unsigned (suitable for F-Droid rebuilds).
+      - name: Restore release keystore (optional)
+        id: keystore
+        env:
+          KS_B64: ${{ secrets.ZENVYRA_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${KS_B64:-}" ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No ZENVYRA_KEYSTORE_BASE64 secret — building unsigned release APKs."
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/zenvyra-release.jks"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "ZENVYRA_KEYSTORE_PATH=$RUNNER_TEMP/zenvyra-release.jks" >> "$GITHUB_ENV"
+
+      - name: Assemble release (R8 minify + ABI splits)
+        env:
+          ZENVYRA_KEYSTORE_PASSWORD: ${{ secrets.ZENVYRA_KEYSTORE_PASSWORD }}
+          ZENVYRA_KEY_ALIAS: ${{ secrets.ZENVYRA_KEY_ALIAS }}
+          ZENVYRA_KEY_PASSWORD: ${{ secrets.ZENVYRA_KEY_PASSWORD }}
+        run: bash ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify release APKs and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          test -d "$APK_DIR"
+          # AGP names: app-<abi>-release.apk and optionally app-universal-release.apk
+          mapfile -t found < <(find "$APK_DIR" -maxdepth 1 -type f -name 'app-*-release*.apk' | sort)
+          if [[ ${#found[@]} -lt 4 ]]; then
+            echo "Expected ABI-split release APKs, found:" >&2
+            find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort >&2 || true
+            exit 1
+          fi
+          for f in "${found[@]}"; do
+            test -s "$f"
+          done
+          bash scripts/checksum-apks.sh "$APK_DIR"
+          {
+            echo "## Release APKs"
+            echo
+            for f in "${found[@]}"; do
+              printf -- '- **%s** — %s\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)"
+            done
+            echo
+            echo "SHA-256 sums are in SHA256SUMS.txt."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package release artifact ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          (cd "$APK_DIR" && zip -9 zenvyra-release-apks.zip app-*-release*.apk SHA256SUMS.txt)
+
+      - name: Upload release ZIP artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenvyra-release-apks
+          path: app/build/outputs/apk/release/zenvyra-release-apks.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          APK_DIR="app/build/outputs/apk/release"
+          if [[ -n "${ZENVYRA_KEYSTORE_PATH:-}" ]]; then
+            SIGNED_NOTE="signed with repository keystore"
+          else
+            SIGNED_NOTE="unsigned (set ZENVYRA_KEYSTORE_* secrets for signed CI builds)"
+          fi
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          echo "Zenvyra ${TAG}" > "$NOTES_FILE"
+          echo >> "$NOTES_FILE"
+          echo "Built from ${GITHUB_SHA}. R8 minify + resource shrink enabled. ABI-split APKs (${SIGNED_NOTE})." >> "$NOTES_FILE"
+          echo >> "$NOTES_FILE"
+          echo "Verify downloads:" >> "$NOTES_FILE"
+          echo '```' >> "$NOTES_FILE"
+          echo "sha256sum -c SHA256SUMS.txt" >> "$NOTES_FILE"
+          echo '```' >> "$NOTES_FILE"
+          echo >> "$NOTES_FILE"
+          echo "Prefer **app-arm64-v8a-release.apk** on modern phones." >> "$NOTES_FILE"
+          echo "See LICENSE (Apache-2.0) and NOTICE for third-party terms." >> "$NOTES_FILE"
+          echo "F-Droid / Obtainium can track this release; Fastlane metadata is under fastlane/metadata/android/." >> "$NOTES_FILE"
+          assets=()
+          while IFS= read -r f; do assets+=("$f"); done < <(find "$APK_DIR" -maxdepth 1 -type f \( -name 'app-*-release*.apk' -o -name 'SHA256SUMS.txt' \) | sort)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "${assets[@]}" --title "Zenvyra ${TAG}" --notes-file "$NOTES_FILE"
+          fi
+          echo "Release: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

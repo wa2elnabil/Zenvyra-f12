@@ -1,0 +1,5 @@
+Version 1.1.0 (versionCode 3)
+• R8-minified release pipeline with ABI-split APKs and SHA-256 checksums
+• Kill-switch and reconnect stability improvements
+• AMOLED royal-blue theme, protection labels, Smart Connect switch
+• Subscription and protocol hardening
